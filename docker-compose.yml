@@ -1,0 +1,26 @@
+services:
+  refund-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: refund-approval-agent
+    ports:
+      - "8000:8000"
+    environment:
+      - APPROVAL_THRESHOLD=${APPROVAL_THRESHOLD:-100.0}
+      - DATABASE_PATH=/data/refunds.db
+      - LLM_PROVIDER=${LLM_PROVIDER:-mock}
+      - APP_ENV=production
+    volumes:
+      - refund_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  refund_data:
+    driver: local

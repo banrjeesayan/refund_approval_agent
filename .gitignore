@@ -1,0 +1,37 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Environments
+.venv/
+env/
+venv/
+ENV/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local databases & persistent storage
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+test_*.db
+
+# Environment variables & secrets
+.env
+.env.local
+
+# Operating System
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/

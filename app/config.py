@@ -1,0 +1,32 @@
+from typing import Optional, Any
+import os
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application configuration settings."""
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
+
+    # Threshold above which human approval is required (default $100.00)
+    APPROVAL_THRESHOLD: float = 100.0
+
+    # Path to persistent SQLite database
+    DATABASE_PATH: str = os.getenv("DATABASE_PATH", "data/refunds.db")
+
+    # LLM configuration (mock by default for deterministic local/test runs; supports gemini/openai)
+    LLM_PROVIDER: str = "mock"
+    GEMINI_API_KEY: Optional[str] = None
+    OPENAI_API_KEY: Optional[str] = None
+
+    # Application server settings
+    HOST: str = "0.0.0.0"
+    PORT: int = 8000
+    APP_ENV: str = "production"
+    DEBUG: Any = False
+
+
+settings = Settings()
