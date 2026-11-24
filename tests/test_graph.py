@@ -209,7 +209,7 @@ def test_large_refund_rejected_by_human(test_db):
     assert res_resumed["final_amount"] == 0.0
     assert res_resumed["decider"] == "finance_compliance"
     assert res_resumed["payment_status"] == "no_payment_rejected"
-    assert "declined" in res_resumed["customer_message"].lower()
+    assert "could not be approved" in res_resumed["customer_message"].lower() or "declined" in res_resumed["customer_message"].lower()
 
     # Verify audit log
     logs = get_audit_logs(test_db)

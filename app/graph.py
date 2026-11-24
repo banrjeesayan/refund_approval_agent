@@ -1,3 +1,5 @@
+import os
+import json
 import uuid
 from typing import TypedDict, Optional, Dict, Any
 from langgraph.graph import StateGraph, START, END
@@ -38,6 +40,73 @@ class RefundGraphState(TypedDict):
     error: Optional[str]
 
 
+def call_gemini_assessment(order: Dict[str, Any], requested_amount: float, reason: str, api_key: str) -> Optional[Dict[str, Any]]:
+    """
+    Calls Google Gemini API using the official google-genai SDK to draft the refund assessment.
+    Returns dict with keys: decision, amount, reason.
+    Falls back to None if network error, invalid key, or invalid response occurs.
+    """
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        prompt = f"""
+You are an eCommerce refund assessment specialist for an online store.
+Evaluate the customer's refund request based on order information and return policy:
+
+Order Details:
+- Order ID: {order['order_id']}
+- Customer: {order.get('customer_name')}
+- Total Order Value: ${order['total_amount']} {order.get('currency', 'USD')}
+- Items Purchased: {json.dumps(order.get('items', []))}
+- Order Status: {order.get('status')}
+
+Customer Refund Request:
+- Requested Amount: ${requested_amount:.2f}
+- Customer Reason: "{reason}"
+
+Guidelines:
+1. "decision": must be "approve", "partial", or "deny".
+2. If requested amount exceeds total order amount, cap the recommended amount to the order total and set decision to "partial".
+3. If the reason indicates fraudulent claims, duplicate chargebacks, or severe policy violations, set decision to "deny" and amount to 0.0.
+4. If valid, approve the requested amount (or partial if minor issue/restocking adjustment).
+5. "reason": provide a clear, concise justification (1-2 sentences) explaining your decision.
+
+Respond ONLY with a valid JSON object matching this schema:
+{{
+  "decision": "approve" | "partial" | "deny",
+  "amount": <number>,
+  "reason": "<string>"
+}}
+"""
+        response = client.models.generate_content(
+            model=settings.GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+            )
+        )
+        data = json.loads(response.text)
+        decision = str(data.get("decision", "approve")).lower()
+        if decision not in ["approve", "partial", "deny"]:
+            decision = "approve"
+        amount = float(data.get("amount", requested_amount))
+        # Ensure non-negative and not exceeding order total
+        amount = max(0.0, min(amount, float(order["total_amount"])))
+        reason_text = str(data.get("reason", f"Gemini evaluated refund claim: {reason}"))
+
+        return {
+            "decision": decision,
+            "amount": amount,
+            "reason": reason_text
+        }
+    except Exception as e:
+        print(f"[Gemini API Warning] Assessment failed: {e}. Falling back to rule-based engine.")
+        return None
+
+
 def intake_node(state: RefundGraphState) -> Dict[str, Any]:
     """Step 1: Read refund request and lookup order in mock orders table."""
     order = get_order(state["order_id"], db_path=state.get("db_path"))
@@ -66,28 +135,45 @@ def assess_node(state: RefundGraphState) -> Dict[str, Any]:
         req_amt = float(state["requested_amount"])
         reason = state["reason"].strip()
 
-        # LLM or deterministic fallback
-        if req_amt > order_total:
-            drafted_dec = "partial"
-            drafted_amt = order_total
-            drafted_reason = (
-                f"Requested amount (${req_amt:.2f}) exceeds total order value (${order_total:.2f}). "
-                f"Adjusted to order total."
-            )
+        # Check if Gemini API is enabled and API key is configured
+        gemini_key = (
+            settings.GEMINI_API_KEY
+            or settings.GOOGLE_API_KEY
+            or os.getenv("GEMINI_API_KEY")
+            or os.getenv("GOOGLE_API_KEY")
+        )
+        gemini_result = None
+
+        if settings.LLM_PROVIDER.lower() == "gemini" and gemini_key:
+            gemini_result = call_gemini_assessment(order, req_amt, reason, gemini_key)
+
+        if gemini_result:
+            drafted_dec = gemini_result["decision"]
+            drafted_amt = gemini_result["amount"]
+            drafted_reason = gemini_result["reason"]
         else:
-            reason_lower = reason.lower()
-            if any(term in reason_lower for term in ["fraud", "stolen", "unauthorized charge", "chargeback"]):
-                drafted_dec = "deny"
-                drafted_amt = 0.0
-                drafted_reason = f"Denied by automated risk assessment: flagged keyword in reason '{reason}'."
-            elif req_amt < order_total and ("partial" in reason_lower or "missing" in reason_lower or "part" in reason_lower):
+            # Deterministic business logic fallback
+            if req_amt > order_total:
                 drafted_dec = "partial"
-                drafted_amt = req_amt
-                drafted_reason = f"Drafted partial refund of ${req_amt:.2f} based on reason: '{reason}'."
+                drafted_amt = order_total
+                drafted_reason = (
+                    f"Requested amount (${req_amt:.2f}) exceeds total order value (${order_total:.2f}). "
+                    f"Adjusted to order total."
+                )
             else:
-                drafted_dec = "approve"
-                drafted_amt = req_amt
-                drafted_reason = f"Approved within standard return policy for reason: '{reason}'."
+                reason_lower = reason.lower()
+                if any(term in reason_lower for term in ["fraud", "stolen", "unauthorized charge", "chargeback"]):
+                    drafted_dec = "deny"
+                    drafted_amt = 0.0
+                    drafted_reason = f"Denied by automated risk assessment: flagged keyword in reason '{reason}'."
+                elif req_amt < order_total and ("partial" in reason_lower or "missing" in reason_lower or "part" in reason_lower):
+                    drafted_dec = "partial"
+                    drafted_amt = req_amt
+                    drafted_reason = f"Drafted partial refund of ${req_amt:.2f} based on reason: '{reason}'."
+                else:
+                    drafted_dec = "approve"
+                    drafted_amt = req_amt
+                    drafted_reason = f"Approved within standard return policy for reason: '{reason}'."
 
     # Persist drafted assessment to DB so pending list has immediate access
     update_refund_request(
@@ -248,8 +334,8 @@ def notify_node(state: RefundGraphState) -> Dict[str, Any]:
     else:
         msg = (
             f"Dear {customer_name},\n\n"
-            f"Your refund request for Order #{state['order_id']} has been declined.\n"
-            f"Reason: {state['final_reason']}\n"
+            f"We have completed review of your refund request for Order #{state['order_id']}.\n"
+            f"Unfortunately, your refund could not be approved at this time. Reason: {state['final_reason']}.\n"
             f"If you believe this is in error, please reply to this notice or contact support."
         )
 

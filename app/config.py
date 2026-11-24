@@ -17,9 +17,11 @@ class Settings(BaseSettings):
     # Path to persistent SQLite database
     DATABASE_PATH: str = os.getenv("DATABASE_PATH", "data/refunds.db")
 
-    # LLM configuration (mock by default for deterministic local/test runs; supports gemini/openai)
+    # LLM configuration (mock by default for deterministic offline runs; supports gemini/openai)
     LLM_PROVIDER: str = "mock"
     GEMINI_API_KEY: Optional[str] = None
+    GOOGLE_API_KEY: Optional[str] = None
+    GEMINI_MODEL: str = "gemini-2.5-flash"
     OPENAI_API_KEY: Optional[str] = None
 
     # Application server settings
