@@ -1,7 +1,7 @@
 import os
 import json
 import uuid
-from typing import TypedDict, Optional, Dict, Any
+from typing import TypedDict, Optional, Dict, Any, List
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -40,18 +40,52 @@ class RefundGraphState(TypedDict):
     error: Optional[str]
 
 
-def call_gemini_assessment(order: Dict[str, Any], requested_amount: float, reason: str, api_key: str) -> Optional[Dict[str, Any]]:
+def get_gemini_api_keys() -> List[str]:
+    """Retrieves all configured Gemini API keys into a prioritized failover pool."""
+    keys: List[str] = []
+    # Primary single keys
+    for single in [
+        settings.GEMINI_API_KEY,
+        settings.GOOGLE_API_KEY,
+        os.getenv("GEMINI_API_KEY"),
+        os.getenv("GOOGLE_API_KEY"),
+    ]:
+        if single and single.strip() and single.strip() not in keys:
+            keys.append(single.strip())
+
+    # Key pool (comma or newline separated)
+    pool = settings.GEMINI_API_KEYS or os.getenv("GEMINI_API_KEYS")
+    if pool:
+        for k in pool.replace("\n", ",").split(","):
+            k_clean = k.strip()
+            if k_clean and k_clean not in keys:
+                keys.append(k_clean)
+
+    return keys
+
+
+def call_gemini_assessment(
+    order: Dict[str, Any],
+    requested_amount: float,
+    reason: str,
+    api_keys: List[str]
+) -> Optional[Dict[str, Any]]:
     """
     Calls Google Gemini API using the official google-genai SDK to draft the refund assessment.
-    Returns dict with keys: decision, amount, reason.
-    Falls back to None if network error, invalid key, or invalid response occurs.
+    Rotates through api_keys pool if a key fails (e.g. rate limit 429, permission error).
+    Falls back to None if all keys fail or network is unavailable.
     """
+    if not api_keys:
+        return None
+
     try:
         from google import genai
         from google.genai import types
+    except ImportError:
+        print("[Gemini API Warning] google-genai library not installed. Falling back to rules.")
+        return None
 
-        client = genai.Client(api_key=api_key)
-        prompt = f"""
+    prompt = f"""
 You are an eCommerce refund assessment specialist for an online store.
 Evaluate the customer's refund request based on order information and return policy:
 
@@ -80,31 +114,39 @@ Respond ONLY with a valid JSON object matching this schema:
   "reason": "<string>"
 }}
 """
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            )
-        )
-        data = json.loads(response.text)
-        decision = str(data.get("decision", "approve")).lower()
-        if decision not in ["approve", "partial", "deny"]:
-            decision = "approve"
-        amount = float(data.get("amount", requested_amount))
-        # Ensure non-negative and not exceeding order total
-        amount = max(0.0, min(amount, float(order["total_amount"])))
-        reason_text = str(data.get("reason", f"Gemini evaluated refund claim: {reason}"))
 
-        return {
-            "decision": decision,
-            "amount": amount,
-            "reason": reason_text
-        }
-    except Exception as e:
-        print(f"[Gemini API Warning] Assessment failed: {e}. Falling back to rule-based engine.")
-        return None
+    for idx, key in enumerate(api_keys):
+        try:
+            client = genai.Client(api_key=key)
+            response = client.models.generate_content(
+                model=settings.GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                )
+            )
+            data = json.loads(response.text)
+            decision = str(data.get("decision", "approve")).lower()
+            if decision not in ["approve", "partial", "deny"]:
+                decision = "approve"
+            amount = float(data.get("amount", requested_amount))
+            # Ensure non-negative and not exceeding order total
+            amount = max(0.0, min(amount, float(order["total_amount"])))
+            reason_text = str(data.get("reason", f"Gemini evaluated refund claim: {reason}"))
+
+            return {
+                "decision": decision,
+                "amount": amount,
+                "reason": reason_text
+            }
+        except Exception as e:
+            masked = key[:6] + "..." + key[-4:] if len(key) > 10 else "***"
+            print(f"[Gemini API Notice] Key #{idx+1} ({masked}) error: {e}. Trying next key...")
+            continue
+
+    print("[Gemini API Warning] All configured Gemini keys in pool failed. Falling back to rule engine.")
+    return None
 
 
 def intake_node(state: RefundGraphState) -> Dict[str, Any]:
@@ -135,17 +177,12 @@ def assess_node(state: RefundGraphState) -> Dict[str, Any]:
         req_amt = float(state["requested_amount"])
         reason = state["reason"].strip()
 
-        # Check if Gemini API is enabled and API key is configured
-        gemini_key = (
-            settings.GEMINI_API_KEY
-            or settings.GOOGLE_API_KEY
-            or os.getenv("GEMINI_API_KEY")
-            or os.getenv("GOOGLE_API_KEY")
-        )
+        # Check if Gemini API is enabled and API keys are available
+        gemini_keys = get_gemini_api_keys()
         gemini_result = None
 
-        if settings.LLM_PROVIDER.lower() == "gemini" and gemini_key:
-            gemini_result = call_gemini_assessment(order, req_amt, reason, gemini_key)
+        if settings.LLM_PROVIDER.lower() == "gemini" and gemini_keys:
+            gemini_result = call_gemini_assessment(order, req_amt, reason, gemini_keys)
 
         if gemini_result:
             drafted_dec = gemini_result["decision"]
