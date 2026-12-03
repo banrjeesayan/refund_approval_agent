@@ -1,6 +1,7 @@
 import os
 import json
 import sqlite3
+from contextlib import closing
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 from app.config import settings
@@ -38,13 +39,17 @@ def init_db(db_path: Optional[str] = None) -> None:
 
     CREATE TABLE IF NOT EXISTS refund_requests (
         refund_id TEXT PRIMARY KEY,
+        requested_by TEXT,
         order_id TEXT NOT NULL,
         requested_amount REAL NOT NULL,
         reason TEXT NOT NULL,
+        item_sku TEXT,
+        issue_type TEXT,
         status TEXT NOT NULL,
         drafted_decision TEXT,
         drafted_amount REAL,
         drafted_reason TEXT,
+        assessment_source TEXT,
         final_decision TEXT,
         final_amount REAL,
         final_reason TEXT,
@@ -77,7 +82,26 @@ def init_db(db_path: Optional[str] = None) -> None:
         timestamp TEXT NOT NULL,
         details_json TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS login_sessions (
+        token_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        role TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
     """)
+
+    # Add provenance to databases created before assessments tracked their source.
+    cursor.execute("BEGIN IMMEDIATE")
+    columns = {column["name"] for column in cursor.execute("PRAGMA table_info(refund_requests)")}
+    if "assessment_source" not in columns:
+        cursor.execute("ALTER TABLE refund_requests ADD COLUMN assessment_source TEXT")
+    if "item_sku" not in columns:
+        cursor.execute("ALTER TABLE refund_requests ADD COLUMN item_sku TEXT")
+    if "issue_type" not in columns:
+        cursor.execute("ALTER TABLE refund_requests ADD COLUMN issue_type TEXT")
+    if "requested_by" not in columns:
+        cursor.execute("ALTER TABLE refund_requests ADD COLUMN requested_by TEXT")
 
     # Seed mock orders if empty
     cursor.execute("SELECT COUNT(*) FROM orders;")
@@ -174,22 +198,30 @@ def list_orders(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     return result
 
 
-def create_refund_request(refund: Dict[str, Any], db_path: Optional[str] = None) -> None:
+def create_refund_request(
+    refund: Dict[str, Any], db_path: Optional[str] = None, *, if_missing: bool = False
+) -> None:
     conn = get_db_connection(db_path)
     cursor = conn.cursor()
     now = datetime.now(timezone.utc).isoformat()
-    cursor.execute(
-        """INSERT INTO refund_requests (
-            refund_id, order_id, requested_amount, reason, status,
+    sql = """INSERT INTO refund_requests (
+            refund_id, requested_by, order_id, requested_amount, reason, item_sku, issue_type, status,
             drafted_decision, drafted_amount, drafted_reason,
             final_decision, final_amount, final_reason, decider,
             payment_status, customer_message, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+    if if_missing:
+        sql += " ON CONFLICT(refund_id) DO NOTHING"
+    cursor.execute(
+        sql,
         (
             refund["refund_id"],
+            refund.get("requested_by"),
             refund["order_id"],
             refund["requested_amount"],
             refund["reason"],
+            refund.get("item_sku"),
+            refund.get("issue_type"),
             refund.get("status", "processing"),
             refund.get("drafted_decision"),
             refund.get("drafted_amount"),
@@ -208,17 +240,22 @@ def create_refund_request(refund: Dict[str, Any], db_path: Optional[str] = None)
     conn.close()
 
 
-def update_refund_request(refund_id: str, updates: Dict[str, Any], db_path: Optional[str] = None) -> None:
+def update_refund_request(
+    refund_id: str, updates: Dict[str, Any], db_path: Optional[str] = None, *, only_status: Optional[str] = None
+) -> None:
     conn = get_db_connection(db_path)
     cursor = conn.cursor()
-    updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+    updates = {**updates, "updated_at": datetime.now(timezone.utc).isoformat()}
     set_clauses = []
     values = []
     for k, v in updates.items():
         set_clauses.append(f"{k} = ?")
         values.append(v)
     values.append(refund_id)
-    sql = f"UPDATE refund_requests SET {', '.join(set_clauses)} WHERE refund_id = ?;"
+    sql = f"UPDATE refund_requests SET {', '.join(set_clauses)} WHERE refund_id = ?"
+    if only_status is not None:
+        sql += " AND status = ?"
+        values.append(only_status)
     cursor.execute(sql, values)
     conn.commit()
     conn.close()
@@ -254,10 +291,15 @@ def list_pending_refunds(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     return items
 
 
-def list_all_refunds(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+def list_all_refunds(db_path: Optional[str] = None, *, requested_by: Optional[str] = None) -> List[Dict[str, Any]]:
     conn = get_db_connection(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM refund_requests ORDER BY created_at DESC;")
+    if requested_by is None:
+        cursor.execute("SELECT * FROM refund_requests ORDER BY created_at DESC")
+    else:
+        cursor.execute(
+            "SELECT * FROM refund_requests WHERE requested_by = ? ORDER BY created_at DESC", (requested_by,)
+        )
     rows = cursor.fetchall()
     conn.close()
     items = []
@@ -269,48 +311,51 @@ def list_all_refunds(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     return items
 
 
-def record_payment(payment: Dict[str, Any], db_path: Optional[str] = None) -> None:
-    conn = get_db_connection(db_path)
-    cursor = conn.cursor()
+def finalize_refund(audit: Dict[str, Any], db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Commit the decision, audit entry, and mock payment together."""
     now = datetime.now(timezone.utc).isoformat()
-    cursor.execute(
-        """INSERT INTO payments (payment_id, refund_id, order_id, amount, status, processed_at)
-           VALUES (?, ?, ?, ?, ?, ?);""",
-        (
-            payment["payment_id"],
-            payment["refund_id"],
-            payment["order_id"],
-            payment["amount"],
-            payment["status"],
-            payment.get("processed_at", now),
+    refund_id = audit["refund_id"]
+    decision = audit["action"]
+    amount = audit["decided_amount"]
+    reason = audit["decided_reason"]
+    decider = audit["decider"]
+    details = audit["details"]
+    payment_id = details["payment_id"]
+    payment_status = details["payment_status"]
+    status = "completed" if decision == "approved" else "rejected"
+    with closing(get_db_connection(db_path)) as conn, conn:
+        updated = conn.execute(
+            """UPDATE refund_requests
+               SET status = ?, final_decision = ?, final_amount = ?, final_reason = ?,
+                   decider = ?, payment_status = ?, updated_at = ?
+               WHERE refund_id = ? AND final_decision IS NULL""",
+            (status, decision, amount, reason, decider, payment_status, now, refund_id),
         )
-    )
-    conn.commit()
-    conn.close()
-
-
-def record_audit_log(audit: Dict[str, Any], db_path: Optional[str] = None) -> None:
-    conn = get_db_connection(db_path)
-    cursor = conn.cursor()
-    now = datetime.now(timezone.utc).isoformat()
-    details_json = json.dumps(audit.get("details", {}))
-    cursor.execute(
-        """INSERT INTO audit_logs (audit_id, refund_id, order_id, action, decider, decided_amount, decided_reason, timestamp, details_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-        (
-            audit["audit_id"],
-            audit["refund_id"],
-            audit["order_id"],
-            audit["action"],
-            audit["decider"],
-            audit["decided_amount"],
-            audit["decided_reason"],
-            audit.get("timestamp", now),
-            details_json,
+        if not updated.rowcount:
+            # A checkpoint replay must continue with the decision already recorded.
+            recorded = conn.execute(
+                """SELECT final_decision, final_amount, final_reason, decider, payment_status,
+                          (SELECT payment_id FROM payments WHERE refund_id = r.refund_id LIMIT 1) AS payment_id
+                   FROM refund_requests AS r WHERE refund_id = ?""",
+                (refund_id,),
+            ).fetchone()
+            if recorded is None:
+                raise LookupError(f"Refund {refund_id} does not exist")
+            return dict(recorded)
+        if payment_id is not None:
+            conn.execute(
+                """INSERT INTO payments (payment_id, refund_id, order_id, amount, status, processed_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (payment_id, refund_id, audit["order_id"], amount, payment_status, now),
+            )
+        conn.execute(
+            """INSERT INTO audit_logs (audit_id, refund_id, order_id, action, decider,
+                                       decided_amount, decided_reason, timestamp, details_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (audit["audit_id"], refund_id, audit["order_id"], decision, decider, amount,
+             reason, now, json.dumps(details)),
         )
-    )
-    conn.commit()
-    conn.close()
+        return {"payment_id": payment_id, "payment_status": payment_status}
 
 
 def get_audit_logs(db_path: Optional[str] = None) -> List[Dict[str, Any]]:

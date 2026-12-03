@@ -35,3 +35,7 @@ Thumbs.db
 # IDEs
 .vscode/
 .idea/
+
+# Frontend dependencies and generated bundle
+frontend/node_modules/
+app/static/dist/

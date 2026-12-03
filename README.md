@@ -5,7 +5,6 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com)
 [![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-purple.svg)](https://langchain-ai.github.io/langgraph/)
 [![Docker](https://img.shields.io/badge/Docker-compose-2496ED.svg)](https://www.docker.com/)
-[![Tests](https://img.shields.io/badge/Tests-Passing%20(14%2F14)-success.svg)]()
 
 An automated refund decision workflow powered by **LangGraph** and **FastAPI**. Small refunds (amounts below or equal to a configurable threshold, default `$100.00`) are evaluated and issued automatically. Large refunds exceeding the threshold automatically **pause** at a gate interrupt, awaiting review from a human finance reviewer. Reviewers can **Approve as Drafted**, **Edit Amount / Reason**, or **Reject**. All state checkpoints and audit records are durably saved to a persistent SQLite volume, allowing pending runs to survive full system restarts without data loss.
 
@@ -17,15 +16,15 @@ The refund processing lifecycle is built as a stateful directed acyclic graph (D
 
 ```mermaid
 flowchart TD
-    Start([POST /refunds]) --> Intake[Node 1: intake\nValidate order & fetch customer data]
+    Start(["Support signs in and submits POST /refunds"]) --> Intake[Node 1: intake\nValidate order & fetch customer data]
     Intake --> Assess[Node 2: assess\nAI/rule engine drafts decision, amount & reason]
     Assess --> Gate{Node 3: gate\nDrafted amount > Threshold?}
     
-    Gate -- "No (<= $100.00)\nAuto-Approved" --> Execute
+    Gate -- "No (<= $100.00)\nResolve automatically" --> Execute
     
     Gate -- "Yes (> $100.00)\nTrigger interrupt()" --> Paused[⏸ Paused at Checkpoint\nStatus: pending_approval\nSaved to Persistent DB]
     
-    Paused -.-> Reviewer([Human Reviewer UI / API])
+    Paused -.-> Reviewer(["Finance signs in and reviews"])
     Reviewer -- "POST /refunds/{id}/decision\nCommand(resume=decision)" --> Resume[Resume Gate Execution]
     
     Resume -- "Approve / Edit / Reject" --> Execute[Node 4: execute\nRecord in mock payments table &\nwrite finance audit log]
@@ -53,10 +52,10 @@ flowchart TD
 1. **`intake`**: Reads the incoming request (`order_id`, `requested_amount`, `reason`) and validates against the mock orders database (`orders` table). Retrieves customer profile and order line items.
 2. **`assess`**: Drafts a recommended decision (`approve`, `partial`, `deny`), recommended amount, and explanatory reason. Checks order limits and flags policy violations or risk keywords.
 3. **`gate`**: Compares drafted amount against `APPROVAL_THRESHOLD` (default `$100.00`).
-   - If **`<= threshold`**: Bypasses human review, auto-approves as `automated_agent`, and continues immediately to `execute`.
+   - If **`<= threshold`**: Resolves the draft as `automated_agent` and continues immediately to `execute`.
    - If **`> threshold`**: Triggers `interrupt(...)`. LangGraph checkpoints the current state to the persistent SQLite database, and the execution suspends.
    - Upon resumption with `Command(resume=payload)` (`approve`, `edit`, or `reject`), evaluates the human input and sets the final amount and decider to the human reviewer.
-4. **`execute`**: If approved, records a completed transaction in the mock `payments` table. Records a permanent immutable entry in the `audit_logs` table (`who decided what and when`).
+4. **`execute`**: If approved, records a completed transaction in the mock `payments` table. Records an audit entry in the `audit_logs` table (`who decided what and when`).
 5. **`notify`**: Formats a personalized customer notification message containing final decision status, credit timeline, or rejection explanation.
 
 ---
@@ -65,6 +64,7 @@ flowchart TD
 
 ### Prerequisites
 - Python 3.11+ or 3.12+
+- Node.js and npm for the local React build
 - `pip` or `uv`
 
 ### 1. Clone the repository
@@ -84,10 +84,15 @@ pip install -r requirements.txt
 ```bash
 cp .env.example .env
 ```
-*(Default settings work out-of-the-box with no paid API keys required)*
+Set distinct, strong passwords for `SUPPORT_PASSWORD` and `FINANCE_PASSWORD` in
+the untracked `.env` file. The default usernames are `support` and `finance`.
+Give the credentials to different operators. For an offline demo, set
+`LLM_PROVIDER=rules` and leave the Gemini credentials blank.
 
 ### 4. Run the application
 ```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
 uvicorn app.api:app --host 0.0.0.0 --port 8000 --reload
 ```
 
@@ -95,6 +100,30 @@ The application is now live at:
 - **Interactive Review UI**: [http://localhost:8000/](http://localhost:8000/)
 - **API Documentation (Swagger)**: [http://localhost:8000/docs](http://localhost:8000/docs)
 - **Health Check**: [http://localhost:8000/health](http://localhost:8000/health)
+
+### Try the review workflow
+
+Sign in as **support** and choose **New refund**. After you select an order, its
+products, quantities, and line prices appear above the description field. Use
+the product name from the list when entering what the customer reported, then
+enter the amount they requested.
+Drafts above the configured threshold wait in the review queue. Drafts at or below
+the threshold resolve automatically.
+
+Open **My requests** to track the status. Sign in as **finance** in a separate
+browser session to review the pending draft. Choose **Approve**, **Edit**, or
+**Reject**. The audit entry uses the signed-in finance identity. An edit can
+update the amount, the reason, or both. **Decision history** shows the outcome, reviewer, and timestamp.
+Open **View details** to read the final reason and customer message draft.
+Decision details show the original request, drafted amount, final refund, and
+assessment source. A rejected request keeps the requested amount in its record
+and shows a final refund of `$0.00`.
+
+The sandbox stores mock payments in SQLite and drafts customer messages.
+Support can read its own requests. Finance can access the review queue and audit
+history. The API checks these permissions and blocks a reviewer from deciding a
+request recorded under the same identity. Requests created before sign-in was
+introduced remain available to finance with no requester assigned.
 
 ---
 
@@ -113,7 +142,15 @@ docker compose logs -f
 curl -s http://localhost:8000/health | jq .
 ```
 
-To stop and restart without losing pending refunds:
+For the public submission, clone the repository on a Docker host, configure the
+untracked `.env`, and start the app with `docker compose up -d --build`. Put the
+service behind an HTTPS reverse proxy that forwards the original Host header. Set
+`SESSION_COOKIE_SECURE=true` and keep direct access to port 8000 restricted to
+the proxy. Confirm `/health` on the public URL. Share the reviewer credentials
+privately with your mentor and keep the host and database volume running until
+grading is complete.
+
+To restart without losing pending refunds:
 ```bash
 docker compose restart
 ```
@@ -128,11 +165,11 @@ docker compose down
 
 ## 🧪 How to Run the Tests
 
-A comprehensive test suite of **14 automated tests** covers the graph workflow, API routes, edge cases, and durable restart persistence:
+The automated test suite covers the graph workflow, API routes, edge cases, and durable restart persistence:
 
 ```bash
 # Run pytest with verbose output
-pytest -v
+LLM_PROVIDER=rules pytest -v
 ```
 
 ### Test Coverage Highlights:
@@ -187,11 +224,14 @@ Finance requires a permanent record of **who decided what and when**. The audit 
     "refund_id": "REF-7A1C8E90",
     "order_id": "ORD-1002",
     "action": "rejected",
-    "decider": "finance_reviewer",
+    "decider": "finance",
     "decided_amount": 0.0,
     "decided_reason": "Return request is outside policy limit (exceeds 30 days).",
     "timestamp": "2026-11-23T12:05:40.128450Z",
     "details": {
+      "requested_by": "support",
+      "review_action": "reject",
+      "assessment_source": "rules",
       "requested_amount": 350.0,
       "requested_reason": "Changed my mind after 90 days",
       "payment_id": null,
@@ -286,64 +326,12 @@ When the human reviewer takes action via `POST /refunds/{id}/decision`:
 
 ---
 
-## 📹 Video Demonstration Script (5 to 8 Minutes)
+## Screen recording
 
-Follow this exact walkthrough to record your 1080p demo video on your deployed public URL:
-
-### 🎬 Part 1: Architecture & Overview (0:00 - 1:15)
-- Open the deployed public URL in your browser.
-- Point out the **Header Badge** showing the approval threshold (`$100.00`) and the **System Live** health indicator.
-- Explain the business scenario: small refunds go straight through automatically, but amounts exceeding `$100.00` pause for human review to protect store finances.
-
-### 🎬 Part 2: Scenario 1 - Small Refund Auto-Approval (1:15 - 2:15)
-- In the "Submit Refund Request" panel, click the green preset button: **Small Refund ($45.00)** (Order `ORD-1005`, USB-C Charger).
-- Click **Start Refund Run (POST /refunds)**.
-- Show the success alert: *"Refund REF-... went straight through! (Auto-approved by agent)"*.
-- Scroll down to the **Finance Audit Log**: show the new entry with `decider = automated_agent`, amount = `$45.00`, status = `approved`.
-- Note that it never appeared in the pending queue because it was below the `$100.00` threshold.
-
-### 🎬 Part 3: Scenario 2 - Large Refund Pauses & Human Approval (2:15 - 3:30)
-- In the form, select **Large Refund ($175.00)** (Order `ORD-1003`, Office Desk Chair).
-- Click **Start Refund Run**.
-- Show the banner: *"Refund paused at gate! Awaiting human review in pending queue."*
-- Point to the **Pending Review Queue**: the item is now waiting with its AI Drafted Assessment.
-- Click the green **✓ Approve** button. Confirm the dialog.
-- Show the update in the **Finance Audit Log**: decider is now `finance_reviewer`, amount is `$175.00`, action is `approved`.
-
-### 🎬 Part 4: Scenario 3 - Large Refund Edited by Reviewer (3:30 - 4:45)
-- Select the preset **Large Refund ($120.00)** (Order `ORD-1004`, Keyboard Combo).
-- Submit the refund. It pauses in the pending queue.
-- Click the yellow **✎ Edit** button to open the modal.
-- Explain: *"The customer reported sticky keys, but they kept the mouse. I am adjusting the refund to $80.00 with a 33% restocking adjustment."*
-- Change the amount to `80.00` and enter the reason.
-- Click **Save & Approve Edited Amount**.
-- Point to the audit log entry showing the adjusted `$80.00` amount and the reviewer's custom justification.
-
-### 🎬 Part 5: Scenario 4 - Large Refund Rejected (4:45 - 5:45)
-- Select the preset **Large Refund ($350.00)** (Order `ORD-1002`, 4K Gaming Monitor).
-- Submit the refund. It pauses in the pending queue.
-- Click the red **✕ Reject** button.
-- In the confirmation modal, specify reason: *"Exceeds 30-day return policy; customer held item for 90 days."*
-- Click **Confirm Rejection**.
-- Point to the audit log: action is `rejected`, amount is `$0.00`, and payment is declined.
-
-### 🎬 Part 6: Scenario 5 - Server Restart with Pending Refund (5:45 - 6:45)
-- Submit another large refund ($200.00 on Order `ORD-1002`).
-- Show that it appears in the **Pending Review Queue**.
-- Switch to your terminal and execute:
-  ```bash
-  docker compose restart
-  ```
-- Wait 5 seconds for the container to restart. Refresh the browser page.
-- **Show that the pending refund is STILL in the queue!**
-- Click **Approve** to prove the checkpoint resumed seamlessly after the server reboot.
-
-### 🎬 Part 7: Technical Conclusion (6:45 - 7:45)
-- Explain **how the interrupt works and why a normal function call cannot do this**:
-  - Explain state serialization to persistent volume (`/data/refunds.db`).
-  - Explain decoupling of the HTTP lifecycle from human review latency.
-  - Explain how `Command(resume=...)` allows re-entrant execution without duplicating intake or assessment.
-- Conclude the presentation.
+Use the [demo script](REFUND_DEMO_SCRIPT.md) for a 5–8 minute walkthrough and
+the [project and LLM guide](REFUND_PROJECT_AND_LLM.md) for the architecture
+explanation. Record the deployed URL in 1080p with your own voice. Review the
+first 20 seconds for audio and keep credentials and API keys off camera.
 
 ---
 
@@ -352,11 +340,14 @@ Follow this exact walkthrough to record your 1080p demo video on your deployed p
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/` | Web UI review dashboard with pending queue & audit log |
+| `POST` | `/auth/login` | Signs in a support or finance account and sets a session cookie |
+| `GET` | `/auth/me` | Returns the signed-in username and role |
+| `POST` | `/auth/logout` | Revokes the current session |
 | `GET` | `/health` | Healthcheck endpoint (`status`, `threshold`, `database`) |
-| `POST` | `/refunds` | Starts a refund workflow run |
-| `GET` | `/refunds/pending` | Lists runs waiting for human decision |
-| `POST` | `/refunds/{id}/decision` | Submits human decision (`approve`, `edit`, `reject`) |
-| `GET` | `/refunds` | Lists all refund requests |
+| `POST` | `/refunds` | Starts a refund workflow run for support |
+| `GET` | `/refunds/pending` | Lists runs waiting for finance review |
+| `POST` | `/refunds/{id}/decision` | Submits a finance decision (`approve`, `edit`, `reject`) |
+| `GET` | `/refunds` | Lists the requester’s own refunds or all refunds for finance |
 | `GET` | `/refunds/{id}` | Gets a specific refund request |
 | `GET` | `/audit-logs` | Finance audit log (who decided what and when) |
 | `GET` | `/orders` | Mock orders database catalog |

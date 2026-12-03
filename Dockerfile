@@ -1,3 +1,10 @@
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /app
+COPY frontend/package.json frontend/package-lock.json ./frontend/
+RUN npm --prefix frontend ci
+COPY frontend/*.js frontend/*.jsx ./frontend/
+RUN npm --prefix frontend run build
+
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -24,6 +31,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application source code
 COPY app/ ./app/
+COPY --from=frontend /app/app/static/dist/ ./app/static/dist/
 COPY tests/ ./tests/
 
 # Expose port

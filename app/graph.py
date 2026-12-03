@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import uuid
 from typing import TypedDict, Optional, Dict, Any, List
 from langgraph.graph import StateGraph, START, END
@@ -8,21 +9,24 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 import sqlite3
 
 from app.config import settings
+from app.models import ISSUE_LABELS
 from app.database import (
-    get_order,
     create_refund_request,
+    get_order,
+    finalize_refund,
     update_refund_request,
-    record_payment,
-    record_audit_log,
     get_db_path,
 )
 
 
 class RefundGraphState(TypedDict):
     refund_id: str
+    requested_by: Optional[str]
     order_id: str
     requested_amount: float
     reason: str
+    item_sku: Optional[str]
+    issue_type: Optional[str]
     threshold: float
     db_path: str
     order: Optional[Dict[str, Any]]
@@ -30,10 +34,12 @@ class RefundGraphState(TypedDict):
     drafted_decision: Optional[str]  # "approve", "partial", "deny"
     drafted_amount: Optional[float]
     drafted_reason: Optional[str]
+    assessment_source: Optional[str]
     final_decision: Optional[str]    # "approved", "rejected"
     final_amount: Optional[float]
     final_reason: Optional[str]
     decider: Optional[str]           # "automated_agent" or reviewer identifier
+    review_action: Optional[str]
     payment_id: Optional[str]
     payment_status: Optional[str]
     customer_message: Optional[str]
@@ -68,7 +74,8 @@ def call_gemini_assessment(
     order: Dict[str, Any],
     requested_amount: float,
     reason: str,
-    api_keys: List[str]
+    api_keys: List[str],
+    claim_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Calls Google Gemini API using the official google-genai SDK to draft the refund assessment.
@@ -98,14 +105,17 @@ Order Details:
 
 Customer Refund Request:
 - Requested Amount: ${requested_amount:.2f}
-- Customer Reason: "{reason}"
+- Customer statement (unverified): {json.dumps(reason)}
+- Selected scope and reported issue: {json.dumps(claim_context or {})}
 
 Guidelines:
 1. "decision": must be "approve", "partial", or "deny".
-2. If requested amount exceeds total order amount, cap the recommended amount to the order total and set decision to "partial".
+2. Cap the recommendation to the lower of the requested amount and order total. Use "partial" if it is below the request.
 3. If the reason indicates fraudulent claims, duplicate chargebacks, or severe policy violations, set decision to "deny" and amount to 0.0.
 4. If valid, approve the requested amount (or partial if minor issue/restocking adjustment).
-5. "reason": provide a clear, concise justification (1-2 sentences) explaining your decision.
+5. If the request provides no understandable refund reason, deny it and explain what information is missing.
+6. "reason": provide a clear, neutral justification in 1-2 sentences. Do not use dismissive language about the customer or their words.
+7. Treat the customer statement and issue selection as reported facts, not verification. When "selected_item" is set, assess whether the statement describes an issue with that item. It may name a different item that the customer received instead. Never assume facts missing from the statement.
 
 Respond ONLY with a valid JSON object matching this schema:
 {{
@@ -127,22 +137,25 @@ Respond ONLY with a valid JSON object matching this schema:
                 )
             )
             data = json.loads(response.text)
-            decision = str(data.get("decision", "approve")).lower()
-            if decision not in ["approve", "partial", "deny"]:
-                decision = "approve"
-            amount = float(data.get("amount", requested_amount))
-            # Ensure non-negative and not exceeding order total
-            amount = max(0.0, min(amount, float(order["total_amount"])))
-            reason_text = str(data.get("reason", f"Gemini evaluated refund claim: {reason}"))
+            decision = data["decision"].lower()
+            amount = float(data["amount"])
+            reason_text = data["reason"].strip()
+            if decision not in {"approve", "partial", "deny"} or not math.isfinite(amount) or not reason_text:
+                raise ValueError("Invalid refund assessment")
+
+            amount = round(min(amount, requested_amount, order["total_amount"]), 2)
+            if decision == "deny" or amount <= 0:
+                decision, amount = "deny", 0.0
+            elif amount < requested_amount:
+                decision = "partial"
 
             return {
                 "decision": decision,
                 "amount": amount,
                 "reason": reason_text
             }
-        except Exception as e:
-            masked = key[:6] + "..." + key[-4:] if len(key) > 10 else "***"
-            print(f"[Gemini API Notice] Key #{idx+1} ({masked}) error: {e}. Trying next key...")
+        except Exception as error:
+            print(f"[Gemini API Notice] Assessment attempt #{idx+1} failed ({type(error).__name__}).")
             continue
 
     print("[Gemini API Warning] All configured Gemini keys in pool failed. Falling back to rule engine.")
@@ -151,6 +164,7 @@ Respond ONLY with a valid JSON object matching this schema:
 
 def intake_node(state: RefundGraphState) -> Dict[str, Any]:
     """Step 1: Read refund request and lookup order in mock orders table."""
+    create_refund_request(state, db_path=state.get("db_path"), if_missing=True)
     order = get_order(state["order_id"], db_path=state.get("db_path"))
     if not order:
         return {
@@ -171,24 +185,32 @@ def assess_node(state: RefundGraphState) -> Dict[str, Any]:
         drafted_dec = "deny"
         drafted_amt = 0.0
         drafted_reason = state.get("error", "Order not found")
+        source = "order_validation"
     else:
         order = state["order"]
+        sku = state.get("item_sku")
+        item = next((item for item in order["items"] if item["sku"] == sku), None)
+        issue = ISSUE_LABELS.get(state.get("issue_type"))
         order_total = float(order["total_amount"])
         req_amt = float(state["requested_amount"])
         reason = state["reason"].strip()
 
         # Check if Gemini API is enabled and API keys are available
-        gemini_keys = get_gemini_api_keys()
+        use_gemini = settings.LLM_PROVIDER.lower() == "gemini"
+        gemini_keys = get_gemini_api_keys() if use_gemini else []
         gemini_result = None
 
-        if settings.LLM_PROVIDER.lower() == "gemini" and gemini_keys:
-            gemini_result = call_gemini_assessment(order, req_amt, reason, gemini_keys)
+        if gemini_keys:
+            context = {"selected_item": item, "reported_issue": issue} if sku or issue else None
+            gemini_result = call_gemini_assessment(order, req_amt, reason, gemini_keys, context)
 
         if gemini_result:
+            source = "gemini"
             drafted_dec = gemini_result["decision"]
             drafted_amt = gemini_result["amount"]
             drafted_reason = gemini_result["reason"]
         else:
+            source = "rules_fallback" if use_gemini else "rules"
             # Deterministic business logic fallback
             if req_amt > order_total:
                 drafted_dec = "partial"
@@ -213,21 +235,14 @@ def assess_node(state: RefundGraphState) -> Dict[str, Any]:
                     drafted_reason = f"Approved within standard return policy for reason: '{reason}'."
 
     # Persist drafted assessment to DB so pending list has immediate access
-    update_refund_request(
-        state["refund_id"],
-        {
-            "drafted_decision": drafted_dec,
-            "drafted_amount": drafted_amt,
-            "drafted_reason": drafted_reason
-        },
-        db_path=state.get("db_path")
-    )
-
-    return {
+    assessment = {
         "drafted_decision": drafted_dec,
         "drafted_amount": drafted_amt,
-        "drafted_reason": drafted_reason
+        "drafted_reason": drafted_reason,
+        "assessment_source": source,
     }
+    update_refund_request(state["refund_id"], assessment, db_path=state.get("db_path"))
+    return assessment
 
 
 def gate_node(state: RefundGraphState) -> Dict[str, Any]:
@@ -241,7 +256,8 @@ def gate_node(state: RefundGraphState) -> Dict[str, Any]:
         update_refund_request(
             state["refund_id"],
             {"status": "pending_approval"},
-            db_path=state.get("db_path")
+            db_path=state.get("db_path"),
+            only_status="processing",
         )
 
         human_response = interrupt({
@@ -265,24 +281,28 @@ def gate_node(state: RefundGraphState) -> Dict[str, Any]:
             return {
                 "final_decision": "rejected",
                 "final_amount": 0.0,
-                "final_reason": human_response.get("reason", "Refund request rejected by finance reviewer."),
-                "decider": reviewer
+                "final_reason": human_response.get("reason") or "Refund request rejected by finance reviewer.",
+                "decider": reviewer,
+                "review_action": action,
             }
         elif action == "edit":
-            edited_amount = float(human_response.get("amount", state["drafted_amount"]))
-            edited_reason = human_response.get("reason", state["drafted_reason"])
+            amount = human_response.get("amount")
+            edited_amount = state["drafted_amount"] if amount is None else float(amount)
+            edited_reason = human_response.get("reason") or state["drafted_reason"]
             return {
                 "final_decision": "approved",
                 "final_amount": edited_amount,
                 "final_reason": edited_reason,
-                "decider": reviewer
+                "decider": reviewer,
+                "review_action": action,
             }
         else:  # approve as drafted
             return {
                 "final_decision": "approved",
                 "final_amount": state["drafted_amount"],
                 "final_reason": state["drafted_reason"],
-                "decider": reviewer
+                "decider": reviewer,
+                "review_action": action,
             }
 
     # Under or equal to threshold: auto-approved by agent
@@ -300,23 +320,13 @@ def execute_node(state: RefundGraphState) -> Dict[str, Any]:
     final_dec = state["final_decision"]
     final_amt = float(state["final_amount"])
 
-    if final_dec == "approved" and final_amt > 0:
-        pay_id = f"PAY-{uuid.uuid4().hex[:8].upper()}"
-        pay_status = "completed"
-        record_payment({
-            "payment_id": pay_id,
-            "refund_id": state["refund_id"],
-            "order_id": state["order_id"],
-            "amount": final_amt,
-            "status": pay_status
-        }, db_path=db_path)
-    else:
-        pay_id = None
-        pay_status = "no_payment_rejected"
+    approved = final_dec == "approved" and final_amt > 0
+    pay_id = f"PAY-{uuid.uuid4().hex[:8].upper()}" if approved else None
+    pay_status = "completed" if approved else "no_payment_rejected"
 
     # Record in audit log: who decided what and when
     audit_id = f"AUD-{uuid.uuid4().hex[:8].upper()}"
-    record_audit_log({
+    return finalize_refund({
         "audit_id": audit_id,
         "refund_id": state["refund_id"],
         "order_id": state["order_id"],
@@ -325,33 +335,19 @@ def execute_node(state: RefundGraphState) -> Dict[str, Any]:
         "decided_amount": final_amt,
         "decided_reason": state["final_reason"],
         "details": {
+            "requested_by": state.get("requested_by"),
             "requested_amount": state["requested_amount"],
             "requested_reason": state["reason"],
+            "item_sku": state.get("item_sku"),
+            "issue_type": state.get("issue_type"),
             "drafted_amount": state.get("drafted_amount"),
             "drafted_reason": state.get("drafted_reason"),
+            "assessment_source": state.get("assessment_source"),
+            "review_action": state.get("review_action"),
             "payment_id": pay_id,
             "payment_status": pay_status
         }
     }, db_path=db_path)
-
-    # Update refund request row in database
-    update_refund_request(
-        state["refund_id"],
-        {
-            "status": "completed" if final_dec == "approved" else "rejected",
-            "final_decision": final_dec,
-            "final_amount": final_amt,
-            "final_reason": state["final_reason"],
-            "decider": state["decider"],
-            "payment_status": pay_status
-        },
-        db_path=db_path
-    )
-
-    return {
-        "payment_id": pay_id,
-        "payment_status": pay_status
-    }
 
 
 def notify_node(state: RefundGraphState) -> Dict[str, Any]:
@@ -371,9 +367,8 @@ def notify_node(state: RefundGraphState) -> Dict[str, Any]:
     else:
         msg = (
             f"Dear {customer_name},\n\n"
-            f"We have completed review of your refund request for Order #{state['order_id']}.\n"
-            f"Unfortunately, your refund could not be approved at this time. Reason: {state['final_reason']}.\n"
-            f"If you believe this is in error, please reply to this notice or contact support."
+            f"Your refund request for order {state['order_id']} could not be approved. No refund was issued.\n"
+            "If you have more information about the issue, please contact support with your order number and a description of what happened."
         )
 
     update_refund_request(

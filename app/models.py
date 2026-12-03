@@ -1,8 +1,19 @@
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+ISSUE_LABELS = {
+    "damaged": "Arrived damaged",
+    "defective": "Does not work",
+    "wrong_item": "Wrong item received",
+    "missing": "Item missing",
+    "changed_mind": "Return requested",
+    "other": "Other issue",
+}
 
 
 class RefundCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     order_id: str = Field(
         ...,
         description="ID of the order to refund, e.g. ORD-1001",
@@ -11,6 +22,8 @@ class RefundCreateRequest(BaseModel):
     amount: float = Field(
         ...,
         gt=0,
+        multiple_of=0.01,
+        allow_inf_nan=False,
         description="Requested refund amount in USD",
         json_schema_extra={"example": 120.00}
     )
@@ -20,27 +33,36 @@ class RefundCreateRequest(BaseModel):
         description="Customer-provided refund reason",
         json_schema_extra={"example": "Item arrived damaged"}
     )
+    item_sku: Optional[str] = Field(None, min_length=1, description="Affected item SKU. Omit for a whole-order request.")
+    issue_type: Optional[Literal["damaged", "defective", "wrong_item", "missing", "changed_mind", "other"]] = None
 
 
 class RefundDecisionRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     action: Literal["approve", "edit", "reject"] = Field(
         ...,
         description="Reviewer decision: approve as drafted, edit amount/reason, or reject"
     )
-    amount: Optional[float] = Field(None, gt=0, description="Updated amount (required if action is edit)")
+    amount: Optional[float] = Field(
+        None, gt=0, multiple_of=0.01, allow_inf_nan=False, description="Updated amount for an edit"
+    )
     reason: Optional[str] = Field(None, description="Updated reason or explanation of review decision")
-    reviewer: Optional[str] = Field("finance_reviewer", description="Identifier of the human reviewer")
 
 
 class RefundItem(BaseModel):
     refund_id: str
+    requested_by: Optional[str] = None
     order_id: str
     status: str
     requested_amount: float
     reason: str
+    item_sku: Optional[str] = None
+    issue_type: Optional[str] = None
     drafted_decision: Optional[str] = None
     drafted_amount: Optional[float] = None
     drafted_reason: Optional[str] = None
+    assessment_source: Optional[str] = None
     final_decision: Optional[str] = None
     final_amount: Optional[float] = None
     final_reason: Optional[str] = None

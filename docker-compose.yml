@@ -14,6 +14,11 @@ services:
       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
       - GEMINI_API_KEYS=${GEMINI_API_KEYS:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - SUPPORT_USERNAME=${SUPPORT_USERNAME:-support}
+      - SUPPORT_PASSWORD=${SUPPORT_PASSWORD:-}
+      - FINANCE_USERNAME=${FINANCE_USERNAME:-finance}
+      - FINANCE_PASSWORD=${FINANCE_PASSWORD:-}
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
       - APP_ENV=production
     volumes:
       - refund_data:/data

@@ -1,0 +1,14 @@
+{
+  "name": "refund-desk",
+  "private": true,
+  "scripts": {
+    "build": "esbuild app.jsx --bundle --minify --outfile=../app/static/dist/refund-desk.js"
+  },
+  "dependencies": {
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
