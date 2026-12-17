@@ -1,330 +1,225 @@
-# Refund Approval Agent ⚡
-### LangGraph StateGraph &middot; Human-in-the-Loop Review &middot; Durable Checkpoint Persistence
+# Refund Approval Agent
 
-[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com)
-[![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-purple.svg)](https://langchain-ai.github.io/langgraph/)
-[![Docker](https://img.shields.io/badge/Docker-compose-2496ED.svg)](https://www.docker.com/)
+Refund Desk is a sandbox for support and finance teams to process refund requests. Support submits a request against a mock order. The app drafts a decision, a refund amount, and a reason. Drafts above the approval threshold go to finance for review. Other drafts are resolved automatically. Every final decision has an audit entry and a customer message draft. Approved refunds are recorded as simulated payments in SQLite, and staff can copy the message draft for manual follow-up.
 
-An automated refund decision workflow powered by **LangGraph** and **FastAPI**. Small refunds (amounts below or equal to a configurable threshold, default `$100.00`) are evaluated and issued automatically. Large refunds exceeding the threshold automatically **pause** at a gate interrupt, awaiting review from a human finance reviewer. Reviewers can **Approve as Drafted**, **Edit Amount / Reason**, or **Reject**. All state checkpoints and audit records are durably saved to a persistent SQLite volume, allowing pending runs to survive full system restarts without data loss.
+[GitHub repository](https://github.com/banrjeesayan/refund_approval_agent)
 
----
+## Technology stack
 
-## 🏛 Architecture Diagram
+| Tool or library | Where it is used |
+| --- | --- |
+| Python and FastAPI | The backend serves the dashboard and REST API. Uvicorn runs the web server. See [app/api.py](app/api.py). |
+| Pydantic and Pydantic Settings | Validate API payloads, require positive amounts in whole-cent increments, and load configuration from environment variables or `.env`. See [app/models.py](app/models.py) and [app/config.py](app/config.py). |
+| React and React DOM | Render sign-in, refund intake, the finance queue, and decision details. The browser calls the backend using the Fetch API. See [frontend/](frontend/). |
+| Jinja2, Node.js, npm, and esbuild | Jinja2 serves the HTML shell. npm installs frontend dependencies, and esbuild bundles the React app for FastAPI to serve. See [app/templates/index.html](app/templates/index.html) and [frontend/package.json](frontend/package.json). |
+| LangGraph and `langgraph-checkpoint-sqlite` | Run the refund workflow and persist its state using `SqliteSaver` so finance can resume a pending request. See [app/graph.py](app/graph.py). |
+| Google Gemini API and `google-genai` | Optionally generate the refund assessment. The default model is `gemini-2.5-flash`. Local Python rules handle offline operation and fallback. See [app/graph.py](app/graph.py). |
+| SQLite and Python's `sqlite3` | Store seeded mock orders, refund requests, simulated payments, finance audit entries, and session token hashes. LangGraph keeps its checkpoints in the same database file. See [app/database.py](app/database.py) and [app/auth.py](app/auth.py). |
+| pytest and HTTPX | Exercise API routes through FastAPI's TestClient and verify graph behavior and restart persistence. See [tests/](tests/). |
+| Docker and Docker Compose | Build the frontend and Python service, expose the web app, and keep the SQLite database on a named volume. See [Dockerfile](Dockerfile) and [docker-compose.yml](docker-compose.yml). |
 
-The refund processing lifecycle is built as a stateful directed acyclic graph (DAG) using LangGraph:
+## Architecture diagram
 
 ```mermaid
 flowchart TD
-    Start(["Support signs in and submits POST /refunds"]) --> Intake[Node 1: intake\nValidate order & fetch customer data]
-    Intake --> Assess[Node 2: assess\nAI/rule engine drafts decision, amount & reason]
-    Assess --> Gate{Node 3: gate\nDrafted amount > Threshold?}
-    
-    Gate -- "No (<= $100.00)\nResolve automatically" --> Execute
-    
-    Gate -- "Yes (> $100.00)\nTrigger interrupt()" --> Paused[⏸ Paused at Checkpoint\nStatus: pending_approval\nSaved to Persistent DB]
-    
-    Paused -.-> Reviewer(["Finance signs in and reviews"])
-    Reviewer -- "POST /refunds/{id}/decision\nCommand(resume=decision)" --> Resume[Resume Gate Execution]
-    
-    Resume -- "Approve / Edit / Reject" --> Execute[Node 4: execute\nRecord in mock payments table &\nwrite finance audit log]
-    
-    Execute --> Notify[Node 5: notify\nDraft customer notification message]
-    Notify --> Finished([End / HTTP Response])
-
-    subgraph Storage ["Persistent Volume (/data/refunds.db)"]
-        Checkpointer[(LangGraph Checkpoints & Writes)]
-        Orders[(Mock Orders Table)]
-        Refunds[(Refund Requests)]
-        Payments[(Payments Table)]
-        AuditLog[(Finance Audit Trail)]
-    end
-
-    Gate <--> Checkpointer
-    Resume <--> Checkpointer
-    Execute --> Payments
-    Execute --> AuditLog
-    Intake <--> Orders
-    Assess <--> Refunds
+    Support["Support dashboard"] -->|"POST /refunds"| API["FastAPI"]
+    API --> Intake["intake · Load the mock order"]
+    Intake --> Assess["assess · Draft decision, amount, and reason"]
+    Assess <-->|"Optional model call"| Gemini["Google Gemini API"]
+    Assess --> Gate{"gate · Drafted amount above the threshold?"}
+    Gate -->|"At or below threshold"| Execute["execute · Save final decision, audit entry, and any mock payment"]
+    Gate -->|"Above threshold"| Pause["Pause with pending_approval"]
+    Pause -->|"Save graph state"| DB[("SQLite · orders, requests, payments, audit, sessions, checkpoints")]
+    Pause --> Finance["Finance dashboard · Approve, edit, or reject"]
+    Finance -->|"POST /refunds/{refund_id}/decision"| Resume["FastAPI · Resume saved graph run"]
+    DB -->|"Load checkpoint"| Resume
+    Resume --> Execute
+    Execute --> DB
+    Execute --> Notify["notify · Save customer message draft"]
 ```
 
-### Graph Execution Steps:
-1. **`intake`**: Reads the incoming request (`order_id`, `requested_amount`, `reason`) and validates against the mock orders database (`orders` table). Retrieves customer profile and order line items.
-2. **`assess`**: Drafts a recommended decision (`approve`, `partial`, `deny`), recommended amount, and explanatory reason. Checks order limits and flags policy violations or risk keywords.
-3. **`gate`**: Compares drafted amount against `APPROVAL_THRESHOLD` (default `$100.00`).
-   - If **`<= threshold`**: Resolves the draft as `automated_agent` and continues immediately to `execute`.
-   - If **`> threshold`**: Triggers `interrupt(...)`. LangGraph checkpoints the current state to the persistent SQLite database, and the execution suspends.
-   - Upon resumption with `Command(resume=payload)` (`approve`, `edit`, or `reject`), evaluates the human input and sets the final amount and decider to the human reviewer.
-4. **`execute`**: If approved, records a completed transaction in the mock `payments` table. Records an audit entry in the `audit_logs` table (`who decided what and when`).
-5. **`notify`**: Formats a personalized customer notification message containing final decision status, credit timeline, or rejection explanation.
+## How the application works
 
----
+1. **Intake.** A support operator selects a mock order in the dashboard and enters the requested amount and the customer's reported issue. The form shows the line items so the operator can name the relevant product in the description. API clients can also supply an `item_sku`. FastAPI checks the order and, when a SKU is supplied, verifies that it belongs to the order and that the requested amount fits within the item total. The graph then loads the order.
+2. **Assessment.** Gemini or local rules propose `approve`, `partial`, or `deny`, with a suggested amount and reason. The app saves the draft and its source with the request.
+3. **Approval gate.** The app compares the **drafted amount** with `APPROVAL_THRESHOLD` (default **$100.00**). A draft at or below the threshold resolves as `automated_agent`. A denial records a $0.00 refund. A draft above the threshold returns `pending_approval` and appears in the finance queue.
+4. **Execution.** After an automatic or finance decision, the app commits the final outcome, audit entry, and any approved mock payment in one SQLite transaction. A rejected request keeps its original requested amount in the record and shows a final refund of $0.00.
+5. **Customer message.** The app formats and saves a text draft in `customer_message`. An approval draft includes the final amount and reason. A rejection draft tells the customer how to follow up. Staff can open **View details** and select **Copy draft**. Message delivery is manual.
 
-## 🚀 Quickstart & How to Run Locally
+### How the Google Gemini API is used
 
-### Prerequisites
-- Python 3.11+ or 3.12+
-- Node.js and npm for the local React build
-- `pip` or `uv`
+When `LLM_PROVIDER=gemini` and a Gemini key is configured, the `assess` step calls `client.models.generate_content()` through the Google Gen AI SDK. The prompt includes the mock order details, the customer's reported issue, the requested amount, and the selected item when available. Gemini returns JSON with `decision`, `amount`, and `reason`.
 
-### 1. Clone the repository
+Python checks the decision label, the proposed amount, and the reason. It caps the amount at the lower of the customer's request and order total, rounds to cents, and sets denials to $0.00. A valid model assessment is recorded as `gemini`. If the configured Gemini mode has no key or all configured keys fail to return a usable result, local rules take over and the source is recorded as `rules_fallback`. Set `LLM_PROVIDER=rules` to use the local amount and keyword rules directly. That mode records the source as `rules`.
+
+### How finance review resumes a refund
+
+Support can submit and track its own requests. Finance can review pending drafts and read decision history. Separate logins set an HTTP-only session cookie, and the backend records the signed-in finance username in the audit log.
+
+For drafts above the threshold, the `gate` node calls LangGraph's `interrupt()`. The checkpointer saves the graph state using the refund ID as its `thread_id`. The API returns the pending request, so the browser can close while the draft waits for finance. A restart can recover the pending run from the same SQLite file.
+
+When a reviewer submits a decision, the API resumes that run with `Command(resume=...)`. LangGraph re-enters the gate with the saved draft and continues to execution and notification.
+
+| Finance action | Result |
+| --- | --- |
+| **Approve** | Use the drafted amount and reason. |
+| **Edit** | Update the amount, reason, or both, then approve. The final amount must stay within the request and order total. |
+| **Reject** | Record a rejection with a final refund of $0.00. |
+
+See the [project and LLM guide](REFUND_PROJECT_AND_LLM.md) for a longer walkthrough.
+
+## Run locally
+
+Use Python 3.12 and Node.js 24 with npm to match the Docker build.
+
 ```bash
-git clone https://github.com/<your-username>/refund-approval-agent.git
-cd refund-approval-agent
-```
-
-### 2. Set up virtual environment and install dependencies
-```bash
+git clone https://github.com/banrjeesayan/refund_approval_agent.git
+cd refund_approval_agent
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 3. Configure environment
-```bash
+python -m pip install -r requirements.txt
 cp .env.example .env
 ```
-Set distinct, strong passwords for `SUPPORT_PASSWORD` and `FINANCE_PASSWORD` in
-the untracked `.env` file. The default usernames are `support` and `finance`.
-Give the credentials to different operators. For an offline demo, set
-`LLM_PROVIDER=rules` and leave the Gemini credentials blank.
 
-### 4. Run the application
+Set different passwords for `SUPPORT_PASSWORD` and `FINANCE_PASSWORD` in `.env`. The default usernames are `support` and `finance`. Set `LLM_PROVIDER=rules` for the offline walkthrough. To try Gemini, set `LLM_PROVIDER=gemini` and supply `GEMINI_API_KEY` in `.env`.
+
 ```bash
 npm --prefix frontend ci
 npm --prefix frontend run build
-uvicorn app.api:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn app.api:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-The application is now live at:
-- **Interactive Review UI**: [http://localhost:8000/](http://localhost:8000/)
-- **API Documentation (Swagger)**: [http://localhost:8000/docs](http://localhost:8000/docs)
-- **Health Check**: [http://localhost:8000/health](http://localhost:8000/health)
+Open the [dashboard](http://localhost:8000/), [Swagger API documentation](http://localhost:8000/docs), or [health endpoint](http://localhost:8000/health).
 
-### Try the review workflow
+### Try both approval paths
 
-Sign in as **support** and choose **New refund**. After you select an order, its
-products, quantities, and line prices appear above the description field. Use
-the product name from the list when entering what the customer reported, then
-enter the amount they requested.
-Drafts above the configured threshold wait in the review queue. Drafts at or below
-the threshold resolve automatically.
+Use offline rules and the default $100 threshold for these examples.
 
-Open **My requests** to track the status. Sign in as **finance** in a separate
-browser session to review the pending draft. Choose **Approve**, **Edit**, or
-**Reject**. The audit entry uses the signed-in finance identity. An edit can
-update the amount, the reason, or both. **Decision history** shows the outcome, reviewer, and timestamp.
-Open **View details** to read the final reason and customer message draft.
-Decision details show the original request, drafted amount, final refund, and
-assessment source. A rejected request keeps the requested amount in its record
-and shows a final refund of `$0.00`.
+1. Sign in as **support**. Choose **New refund** and submit $45 for `ORD-1005` with the reason “Customer changed mind before opening.” **My requests** shows an automatic approval.
+2. Submit $120 for `ORD-1004` with the reason “Mechanical Gaming Keyboard arrived damaged.” **My requests** shows that it is awaiting finance.
+3. Sign in as **finance** in a separate browser session. In **Review queue**, choose **Edit** for the $120 draft, set the amount to $80, and enter “Approved a refund for the damaged keyboard.”
+4. Open **Decision history** and view the refund details to see the $120 request, the $80 final refund, the reviewer, and the customer message draft.
 
-The sandbox stores mock payments in SQLite and drafts customer messages.
-Support can read its own requests. Finance can access the review queue and audit
-history. The API checks these permissions and blocks a reviewer from deciding a
-request recorded under the same identity. Requests created before sign-in was
-introduced remain available to finance with no requester assigned.
+## Deploy with Docker Compose
 
----
-
-## 🐳 How to Deploy with Docker & Docker Compose
-
-The application is fully containerized and configured with a **persistent Docker volume** so pending refund checkpoints survive restarts:
+Clone the repository on a Docker host, copy `.env.example` to `.env`, and set the role passwords and assessment mode as described above. Start the service from the repository root.
 
 ```bash
-# Build and start container in background
 docker compose up -d --build
-
-# View container logs
 docker compose logs -f
-
-# Verify health status
-curl -s http://localhost:8000/health | jq .
 ```
 
-For the public submission, clone the repository on a Docker host, configure the
-untracked `.env`, and start the app with `docker compose up -d --build`. Put the
-service behind an HTTPS reverse proxy that forwards the original Host header. Set
-`SESSION_COOKIE_SECURE=true` and keep direct access to port 8000 restricted to
-the proxy. Confirm `/health` on the public URL. Share the reviewer credentials
-privately with your mentor and keep the host and database volume running until
-grading is complete.
-
-To restart without losing pending refunds:
-```bash
-docker compose restart
-```
-
-To shut down while preserving volume data:
-```bash
-docker compose down
-# (Volume refund_data remains intact)
-```
-
----
-
-## 🧪 How to Run the Tests
-
-The automated test suite covers the graph workflow, API routes, edge cases, and durable restart persistence:
+Check it in a separate terminal.
 
 ```bash
-# Run pytest with verbose output
-LLM_PROVIDER=rules pytest -v
+curl -fsS http://localhost:8000/health
 ```
 
-### Test Coverage Highlights:
-- `tests/test_graph.py`:
-  - `test_small_refund_auto_approved`: Validates amount `<= 100` auto-approves with `automated_agent`.
-  - `test_large_refund_interrupted_and_approved`: Validates amount `> 100` interrupts and resumes with approval.
-  - `test_large_refund_edited_by_human`: Validates human adjustment of amount (e.g. `$120` &rarr; `$80`) and reason.
-  - `test_large_refund_rejected_by_human`: Validates human rejection (`$0.00` payment, rejection audit log).
-- `tests/test_persistence.py`:
-  - `test_pending_refund_survives_restart`: Pauses a large refund, completely closes database connection and destroys all in-memory graph objects, re-initializes from disk storage, and verifies the pending refund can be queried and resumed.
-- `tests/test_api.py`:
-  - Validates all REST endpoints (`/health`, `/orders`, `/refunds`, `/refunds/pending`, `/refunds/{id}/decision`, `/audit-logs`, `/`).
+Compose stores the database at `/data/refunds.db` inside the `refund_data` volume. Pending requests can be resumed after `docker compose restart`. A regular `docker compose down` retains the named volume for a future startup.
 
----
+For a hosted submission, use an HTTPS reverse proxy that forwards the original `Host` header. Set `SESSION_COOKIE_SECURE=true`, restrict direct access to port 8000 to the proxy, and check `/health` on the deployed URL. Share the URL with your mentor and send the sign-in credentials privately.
 
-## ⚙️ How to Set the Approval Threshold
+## Run the tests
 
-The approval threshold controls the dollar amount above which a refund requires human approval.
+After installing the Python dependencies, run the test suite in the same virtual environment.
 
-### Method 1: Environment Variable (`.env` or shell)
-Edit `.env`:
-```ini
-APPROVAL_THRESHOLD=100.0
-```
-Or export directly:
 ```bash
-export APPROVAL_THRESHOLD=150.0
+LLM_PROVIDER=rules APPROVAL_THRESHOLD=100.0 python -m pytest -v
 ```
 
-### Method 2: Docker Compose
-In `docker-compose.yml`:
-```yaml
-environment:
-  - APPROVAL_THRESHOLD=100.0
+| Test file | Coverage |
+| --- | --- |
+| [tests/test_graph.py](tests/test_graph.py) | Automatic approval, interruption, and resumption after finance approves, edits, or rejects. |
+| [tests/test_api.py](tests/test_api.py) | API responses, role permissions, request validation, threshold equality, and audit output. |
+| [tests/test_persistence.py](tests/test_persistence.py) | A refund pauses, survives reopening the database, and resumes from its saved checkpoint. |
+
+## Set the approval threshold
+
+Set `APPROVAL_THRESHOLD` in USD in `.env`. For example, the following setting sends drafts above $150.00 to finance and resolves drafts at or below $150.00 automatically.
+
+```dotenv
+APPROVAL_THRESHOLD=150.0
 ```
-Or set before starting:
-```bash
-APPROVAL_THRESHOLD=200.0 docker compose up -d
-```
 
----
+Restart Uvicorn to reload the setting. With Compose, run `docker compose up -d` to apply the new container environment. Previously submitted runs retain the threshold saved with their graph state. Check the current setting at [`/health`](http://localhost:8000/health).
 
-## 📋 Sample of the Finance Audit Log
+## Sample audit log
 
-Finance requires a permanent record of **who decided what and when**. The audit log records decisions from both the automated agent and human reviewers.
+`GET /audit-logs` returns decision records for finance. Each entry records the decision time, final amount, reason, and who made the decision. The `details` object also records the original request, drafted amount, assessment source, review action, and simulated payment reference. Here is a sample from the $120 request that finance edits to $80.
 
-### Sample API Response (`GET /audit-logs`):
 ```json
 [
-  {
-    "audit_id": "AUD-6B9E2A01",
-    "refund_id": "REF-7A1C8E90",
-    "order_id": "ORD-1002",
-    "action": "rejected",
-    "decider": "finance",
-    "decided_amount": 0.0,
-    "decided_reason": "Return request is outside policy limit (exceeds 30 days).",
-    "timestamp": "2026-11-23T12:05:40.128450Z",
-    "details": {
-      "requested_by": "support",
-      "review_action": "reject",
-      "assessment_source": "rules",
-      "requested_amount": 350.0,
-      "requested_reason": "Changed my mind after 90 days",
-      "payment_id": null,
-      "payment_status": "no_payment_rejected"
-    }
-  },
   {
     "audit_id": "AUD-F4C90812",
     "refund_id": "REF-3D8B41E2",
     "order_id": "ORD-1004",
     "action": "approved",
-    "decider": "hardware_lead",
+    "decider": "finance",
     "decided_amount": 80.0,
-    "decided_reason": "Partial refund approved: replacement keycaps issued, 33% retained.",
-    "timestamp": "2026-11-23T12:04:15.890123Z",
+    "decided_reason": "Approved a refund for the damaged keyboard.",
+    "timestamp": "2026-11-23T12:04:15.890123+00:00",
     "details": {
+      "requested_by": "support",
       "requested_amount": 120.0,
-      "requested_reason": "Keyboard spacebar sticky",
+      "requested_reason": "Mechanical Gaming Keyboard arrived damaged",
+      "item_sku": null,
+      "issue_type": null,
+      "drafted_amount": 120.0,
+      "drafted_reason": "Approved within standard return policy for reason: 'Mechanical Gaming Keyboard arrived damaged'.",
+      "assessment_source": "rules",
+      "review_action": "edit",
       "payment_id": "PAY-8F21B904",
-      "payment_status": "completed"
-    }
-  },
-  {
-    "audit_id": "AUD-C1A5799D",
-    "refund_id": "REF-9B4E63F1",
-    "order_id": "ORD-1003",
-    "action": "approved",
-    "decider": "finance_sarah",
-    "decided_amount": 175.0,
-    "decided_reason": "Approved within standard return policy for reason: 'Office chair tilt lock broken'.",
-    "timestamp": "2026-11-23T12:02:50.412890Z",
-    "details": {
-      "requested_amount": 175.0,
-      "requested_reason": "Office chair tilt lock broken",
-      "payment_id": "PAY-4A99D812",
-      "payment_status": "completed"
-    }
-  },
-  {
-    "audit_id": "AUD-89B0E5D4",
-    "refund_id": "REF-1A2B3C4D",
-    "order_id": "ORD-1005",
-    "action": "approved",
-    "decider": "automated_agent",
-    "decided_amount": 45.0,
-    "decided_reason": "Approved within standard return policy for reason: 'Customer changed mind before opening'.",
-    "timestamp": "2026-11-23T12:00:22.109845Z",
-    "details": {
-      "requested_amount": 45.0,
-      "requested_reason": "Customer changed mind before opening",
-      "payment_id": "PAY-1C2D3E4F",
       "payment_status": "completed"
     }
   }
 ]
 ```
 
-### Audit Log Field Summary:
-| Timestamp | Refund ID | Order ID | Decision | Decider (Who) | Amount | Reason (What & Why) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `12:05:40` | `REF-7A1C8E90` | `ORD-1002` | `rejected` | `finance_reviewer` | **$0.00** | Exceeds 30-day policy limit |
-| `12:04:15` | `REF-3D8B41E2` | `ORD-1004` | `approved` | `hardware_lead` | **$80.00** | Partial refund approved ($40 retained) |
-| `12:02:50` | `REF-9B4E63F1` | `ORD-1003` | `approved` | `finance_sarah` | **$175.00** | Chair defect confirmed |
-| `12:00:22` | `REF-1A2B3C4D` | `ORD-1005` | `approved` | `automated_agent` | **$45.00** | Standard return policy (<= $100 auto) |
+## REST API reference
 
----
+The dashboard calls the FastAPI endpoints below. Sign in through `POST /auth/login` and reuse the session cookie for authenticated requests. The Google Gemini API call, when enabled, runs in the backend during assessment.
 
-## 🧠 Deep Dive: How the Interrupt Works & Why a Normal Function Call Cannot Do This
+| Method and endpoint | Access | Purpose |
+| --- | --- | --- |
+| `GET /` | Public | Load the React dashboard. |
+| `GET /docs` | Public | Open the interactive API reference. |
+| `GET /health` | Public | Check database connectivity and the configured threshold. |
+| `POST /auth/login` | Public | Sign in and receive a session cookie. |
+| `GET /auth/me` | Signed in | Return the session's username and role. |
+| `POST /auth/logout` | Current session | Revoke the session and clear its cookie. |
+| `GET /orders` | Signed in | Load the seeded mock orders and line items. |
+| `POST /refunds` | Support | Validate the request, start the graph, and return the new refund record. |
+| `GET /refunds` | Signed in | List a support operator's own requests or all requests for finance. |
+| `GET /refunds/{refund_id}` | Requester or finance | Get the original request, assessment, and any final decision and message draft. |
+| `GET /refunds/pending` | Finance | List drafts waiting for a reviewer. |
+| `POST /refunds/{refund_id}/decision` | Finance | Approve, edit, or reject a draft and resume the saved run. |
+| `GET /audit-logs` | Finance | Read completed decisions and their audit details. |
 
-### 1. The Temporal Mismatch of Human-in-the-Loop
-A typical synchronous function call (`def process_refund(...)`) executes sequentially on a single CPU thread. In automated operations, standard tasks take milliseconds. However, human review introduces **indeterminate latency**: a finance manager might review a refund in 2 minutes, 4 hours, or 3 days.
+### Example request bodies
 
-If you attempt this with standard function calls or blocking loops:
-- **Thread Starvation & Memory Leaks**: Holding an execution thread open (e.g., `time.sleep()` or waiting on an in-memory queue/future) locks server thread workers and consumes active stack memory.
-- **HTTP Socket Timeout**: The HTTP client initiating `POST /refunds` drops connection after 30–60 seconds with `504 Gateway Timeout`.
-- **Zero Fault Tolerance**: If the server restarts, crashes, deploys a new build, or re-scales, the entire in-memory call stack is destroyed. The refund run is lost forever.
+Send the following JSON to `POST /refunds` as support.
 
-### 2. How LangGraph's Durable `interrupt()` Works
-LangGraph separates **execution state** from **runtime processes**:
-1. When the `gate` node encounters an amount exceeding the threshold, it calls `interrupt(payload)`.
-2. Rather than blocking the thread, LangGraph intercepts the execution, captures the snapshot of all state keys (`order`, `drafted_amount`, `reason`), and commits this checkpoint into SQLite via `SqliteSaver`.
-3. The HTTP request immediately completes, returning `201 Created` with `status: "pending_approval"`. The Python thread is freed immediately back to the server pool.
-4. The database records `status: "pending_approval"`, and the LangGraph checkpointer marks the pending task as waiting at the `gate` node.
+```json
+{
+  "order_id": "ORD-1004",
+  "amount": 120.0,
+  "reason": "Mechanical Gaming Keyboard arrived damaged"
+}
+```
 
-### 3. Re-Entrant Resumption without Redundant Work
-When the human reviewer takes action via `POST /refunds/{id}/decision`:
-1. The endpoint fetches the graph state by `thread_id`.
-2. It calls `graph.invoke(Command(resume=decision_payload), config)`.
-3. LangGraph reconstructs the graph state from the checkpoint database and injects `decision_payload` as the return value of the `interrupt()` expression inside `gate`.
-4. Execution **resumes directly from the gate node**. Earlier nodes (`intake` and `assess`) are **not re-run**, ensuring idempotency and avoiding duplicate API calls or re-drafting.
-5. Execution proceeds smoothly to `execute` (recording the payment and audit log) and `notify` (generating customer message).
+Use the returned `refund_id` in `POST /refunds/{refund_id}/decision`. Send the following JSON as finance.
 
----
+```json
+{
+  "action": "edit",
+  "amount": 80.0,
+  "reason": "Approved a refund for the damaged keyboard."
+}
+```
+
+## Configuration and secrets
+
+Use [`.env.example`](.env.example) as the configuration template. The example leaves password and Gemini key values blank. Keep actual values in your local `.env` or the host's environment variables. Git and Docker both exclude the local `.env`.
 
 ## Screen recording
 
@@ -332,27 +227,3 @@ Use the [demo script](REFUND_DEMO_SCRIPT.md) for a 5–8 minute walkthrough and
 the [project and LLM guide](REFUND_PROJECT_AND_LLM.md) for the architecture
 explanation. Record the deployed URL in 1080p with your own voice. Review the
 first 20 seconds for audio and keep credentials and API keys off camera.
-
----
-
-## 📡 API Reference
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/` | Web UI review dashboard with pending queue & audit log |
-| `POST` | `/auth/login` | Signs in a support or finance account and sets a session cookie |
-| `GET` | `/auth/me` | Returns the signed-in username and role |
-| `POST` | `/auth/logout` | Revokes the current session |
-| `GET` | `/health` | Healthcheck endpoint (`status`, `threshold`, `database`) |
-| `POST` | `/refunds` | Starts a refund workflow run for support |
-| `GET` | `/refunds/pending` | Lists runs waiting for finance review |
-| `POST` | `/refunds/{id}/decision` | Submits a finance decision (`approve`, `edit`, `reject`) |
-| `GET` | `/refunds` | Lists the requester’s own refunds or all refunds for finance |
-| `GET` | `/refunds/{id}` | Gets a specific refund request |
-| `GET` | `/audit-logs` | Finance audit log (who decided what and when) |
-| `GET` | `/orders` | Mock orders database catalog |
-
----
-
-## 🔒 Security & Secrets Note
-This repository contains **no hardcoded secrets or API keys**. All configuration is loaded from environment variables or sensible offline mock defaults.
